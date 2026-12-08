@@ -1,0 +1,153 @@
+import pandas as pd
+pd.set_option('display.width', 200); pd.set_option('display.max_columns', 20)
+def run(title, sql):
+    print(title)
+    display(pd.read_sql(sql, con))
+    print()
+
+run("7.1 Enrollment by site and cohort (BR-37)", """
+SELECT st.site_name, c.cohort_number, COUNT(*) AS subjects_enrolled
+FROM SUBJECT s
+JOIN SITE st ON st.site_id = s.site_id
+JOIN SUBJECT_ASSIGNMENT sa ON sa.subject_id = s.subject_id AND sa.assignment_is_current = 1
+JOIN COHORT c ON c.cohort_id = sa.cohort_id
+WHERE s.study_id = 1
+GROUP BY st.site_name, c.cohort_number
+ORDER BY st.site_name, c.cohort_number
+""")
+
+run("7.2 Overdue and due visits as of 2026-03-04 (BR-15, BR-37)", """
+SELECT s.subject_number, st.site_name, vd.visit_name, sv.planned_visit_date, sv.window_end_date,
+       CASE WHEN sv.window_end_date < '2026-03-04' THEN 'overdue' ELSE 'due' END AS visit_status
+FROM SUBJECT_VISIT sv
+JOIN SUBJECT s ON s.subject_id = sv.subject_id
+JOIN SITE st ON st.site_id = s.site_id
+JOIN VISIT_DEFINITION vd ON vd.visit_def_id = sv.visit_def_id
+WHERE sv.actual_visit_date IS NULL
+  AND sv.planned_visit_date <= '2026-03-04'
+ORDER BY visit_status, s.subject_number
+""")
+
+run("7.3 Open queries by site and age (BR-25, BR-37)", """
+SELECT st.site_name,
+       COUNT(*) AS open_queries,
+       MAX(CAST(julianday('2026-03-04') - julianday(date(q.query_raised_datetime)) AS INTEGER)) AS oldest_age_days
+FROM DATA_QUERY q
+JOIN FORM_INSTANCE fi ON fi.form_instance_id = q.form_instance_id
+JOIN SUBJECT s ON s.subject_id = fi.subject_id
+JOIN SITE st ON st.site_id = s.site_id
+WHERE q.query_status IN ('open', 'reopened')
+GROUP BY st.site_name
+ORDER BY open_queries DESC, st.site_name
+""")
+
+run("7.4 SDV progress by form, Study TC-1B-001 (BR-26, BR-37)", """
+SELECT fd.form_name,
+       COUNT(*) AS forms,
+       SUM(CASE WHEN COALESCE(sdv.sdv_status, 'not started') = 'verified' THEN 1 ELSE 0 END) AS verified,
+       SUM(CASE WHEN COALESCE(sdv.sdv_status, 'not started') = 'partly verified' THEN 1 ELSE 0 END) AS partly_verified,
+       SUM(CASE WHEN COALESCE(sdv.sdv_status, 'not started') = 'not started' THEN 1 ELSE 0 END) AS not_started,
+       ROUND(100 * SUM(CASE WHEN COALESCE(sdv.sdv_status, 'not started') = 'verified' THEN 1 ELSE 0 END) / COUNT(*)) AS pct_verified
+FROM FORM_INSTANCE fi
+JOIN FORM_DEFINITION fd ON fd.form_def_id = fi.form_def_id
+LEFT JOIN SDV_RECORD sdv ON sdv.form_instance_id = fi.form_instance_id
+WHERE fd.study_id = 1 AND fi.form_is_active = 1
+GROUP BY fd.form_name
+ORDER BY pct_verified, fd.form_name
+""")
+
+run("7.5 Adverse events by grade and cohort, pooled over arms (BR-19, BR-37)", """
+SELECT c.cohort_number, ae.ctcae_grade, COUNT(*) AS ae_count
+FROM ADVERSE_EVENT ae
+JOIN FORM_INSTANCE fi ON fi.form_instance_id = ae.form_instance_id
+JOIN SUBJECT_ASSIGNMENT sa ON sa.subject_id = fi.subject_id AND sa.assignment_is_current = 1
+JOIN COHORT c ON c.cohort_id = sa.cohort_id
+WHERE c.study_id = 1
+GROUP BY c.cohort_number, ae.ctcae_grade
+ORDER BY c.cohort_number, ae.ctcae_grade
+""")
+
+run("7.6 DLT summary and escalation decision by cohort (BR-19, BR-20, BR-37)", """
+SELECT v.cohort_number, v.enrolled_count, v.dlt_evaluable_count, v.dlt_count, v.highest_ae_grade,
+       COALESCE(ed.decision_type, 'pending') AS decision
+FROM V_COHORT_SUMMARY v
+LEFT JOIN ESCALATION_DECISION ed ON ed.cohort_id = v.cohort_id
+WHERE v.study_id = 1
+ORDER BY v.cohort_number
+""")
+
+run("7.7 Safety by arm, for unblinded roles only (BR-40)", """
+SELECT c.cohort_number, a.arm_name,
+       COUNT(DISTINCT sa.subject_id) AS subjects,
+       COUNT(ae.ae_id) AS adverse_events,
+       COUNT(d.dlt_id) AS dlts
+FROM SUBJECT_ASSIGNMENT sa
+JOIN COHORT c ON c.cohort_id = sa.cohort_id
+JOIN TREATMENT_ALLOCATION ta ON ta.assignment_id = sa.assignment_id
+JOIN ARM a ON a.arm_id = ta.arm_id
+LEFT JOIN FORM_INSTANCE fi ON fi.subject_id = sa.subject_id
+LEFT JOIN ADVERSE_EVENT ae ON ae.form_instance_id = fi.form_instance_id
+LEFT JOIN DLT_ASSESSMENT d ON d.ae_id = ae.ae_id AND d.dlt_flag = 1
+WHERE c.study_id = 1 AND sa.assignment_is_current = 1
+GROUP BY c.cohort_number, a.arm_name
+ORDER BY c.cohort_number, a.arm_name
+""")
+
+run("7.8 What a blinded role sees: cohort and blind code only (BR-39)", """
+SELECT subject_number, cohort_number, blind_code
+FROM V_SUBJECT_BLINDED
+WHERE study_id = 1
+ORDER BY subject_number
+LIMIT 6
+""")
+
+run("7.9 Lock readiness by cohort (BR-28, BR-37)", """
+SELECT c.cohort_number,
+       COUNT(*) AS subjects,
+       SUM(CASE WHEN r.unresolved_queries + r.forms_not_verified + r.forms_not_signed = 0 THEN 1 ELSE 0 END) AS ready_to_lock,
+       SUM(CASE WHEN r.unresolved_queries + r.forms_not_verified + r.forms_not_signed > 0 THEN 1 ELSE 0 END) AS blocked,
+       SUM(r.unresolved_queries) AS unresolved_queries,
+       SUM(r.forms_not_verified) AS forms_not_verified,
+       SUM(r.forms_not_signed) AS forms_not_signed
+FROM (
+  SELECT sa.subject_id, sa.cohort_id,
+         (SELECT COUNT(*) FROM DATA_QUERY q JOIN FORM_INSTANCE f ON f.form_instance_id = q.form_instance_id
+           WHERE f.subject_id = sa.subject_id AND q.query_status <> 'closed') AS unresolved_queries,
+         (SELECT COUNT(*) FROM FORM_INSTANCE f LEFT JOIN SDV_RECORD v ON v.form_instance_id = f.form_instance_id
+           WHERE f.subject_id = sa.subject_id AND f.form_is_active = 1
+             AND COALESCE(v.sdv_status, 'not started') <> 'verified') AS forms_not_verified,
+         (SELECT COUNT(*) FROM FORM_INSTANCE f
+           WHERE f.subject_id = sa.subject_id AND f.form_is_active = 1
+             AND f.form_entry_status NOT IN ('signed', 'frozen', 'locked')) AS forms_not_signed
+  FROM SUBJECT_ASSIGNMENT sa
+  WHERE sa.assignment_is_current = 1
+) r
+JOIN COHORT c ON c.cohort_id = r.cohort_id
+WHERE c.study_id = 1
+GROUP BY c.cohort_number
+ORDER BY c.cohort_number
+""")
+
+run("7.10 Export extract: vital signs with consistent keys and no direct identifiers (BR-34, BR-35, BR-36)", """
+SELECT s.study_id, s.site_id, s.subject_number, vd.visit_name, fdef.field_label, fv.entered_value
+FROM FIELD_VALUE fv
+JOIN FORM_INSTANCE fi ON fi.form_instance_id = fv.form_instance_id
+JOIN FORM_DEFINITION fd ON fd.form_def_id = fi.form_def_id
+JOIN FIELD_DEFINITION fdef ON fdef.field_id = fv.field_id
+JOIN SUBJECT s ON s.subject_id = fi.subject_id
+JOIN SUBJECT_VISIT sv ON sv.subject_visit_id = fi.subject_visit_id
+JOIN VISIT_DEFINITION vd ON vd.visit_def_id = sv.visit_def_id
+WHERE fd.form_name = 'Vital Signs' AND fv.value_is_active = 1 AND s.study_id = 1
+ORDER BY s.subject_number, vd.planned_day, fdef.field_label
+LIMIT 8
+""")
+
+run("7.11 Audit trail: who changed what, when, and why (BR-30, BR-31)", """
+SELECT a.audited_table, a.audited_record_ref AS record_id, a.audited_field, a.old_value, a.new_value,
+       u.user_full_name AS changed_by, a.change_reason
+FROM AUDIT_LOG a
+JOIN USER_ACCOUNT u ON u.user_id = a.made_by
+WHERE a.audited_table = 'FIELD_VALUE' AND a.change_type = 'update'
+ORDER BY a.change_datetime
+LIMIT 5
+""")
